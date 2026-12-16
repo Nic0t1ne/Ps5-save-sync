@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+data/
+backups/
+respaldos/
+__pycache__/
+*.pyc
+*.sqlite*
+*.bin
