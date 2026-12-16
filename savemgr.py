@@ -70,3 +70,37 @@ def download_title_archive(ip, title, directory, *, opener=None, progress=None):
         return name, digest.hexdigest(), received
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def list_inventory(ip, *, opener=None):
+    """Read actual on-console PS5 save/user inventory. Excludes USB and PS4 entries."""
+    import json
+    # Reuse the same LAN-only validation as archive downloads.
+    base = package_url(ip, "PPSA00000").split("/api/", 1)[0]
+    opener = opener or urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    def get(path, key):
+        with opener.open(base + path, timeout=8) as response:
+            raw = response.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise ValueError("SaveMgr inventory is too large.")
+        obj = json.loads(raw)
+        if not isinstance(obj, dict) or not isinstance(obj.get(key), list):
+            raise ValueError("Unexpected SaveMgr inventory response.")
+        return obj[key]
+    users = {}
+    for user in get("/api/users", "users"):
+        if isinstance(user, dict) and isinstance(user.get("id"), str) and user["id"]:
+            users[user["id"]] = str(user.get("name") or user["id"])
+    groups = {}
+    for save in get("/api/saves", "saves"):
+        if not isinstance(save, dict) or save.get("type") != "ps5" or save.get("usb"):
+            continue
+        uid, title = save.get("uid"), save.get("title_id")
+        if not isinstance(uid, str) or not uid or not isinstance(title, str) or not re.fullmatch(r"PPSA[0-9]{5}", title):
+            continue
+        key = (uid, title)
+        if key not in groups:
+            groups[key] = {"uid": uid, "user": users.get(uid, uid), "title": title,
+                           "game": str(save.get("title_name") or title), "count": 0}
+        groups[key]["count"] += 1
+    return sorted(groups.values(), key=lambda row: (row["user"].casefold(), row["game"].casefold(), row["title"]))
