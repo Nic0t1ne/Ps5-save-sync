@@ -3,6 +3,10 @@ from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 from savemgr import download_title_archive
+import socket
+
+BIND_IP = os.environ.get('BIND_IP', '127.0.0.1')
+SYNC_PORT = int(os.environ.get('SYNC_PORT', '8085'))
 
 DATA=Path(os.environ.get('DATA_DIR','data')); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'sync.sqlite'; BACKUPS=DATA/'backups'; BACKUPS.mkdir(exist_ok=True)
@@ -23,6 +27,38 @@ def private_ip(s):
     if not any(a in ipaddress.IPv4Network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']): raise ValueError('Use a private IP address on your local network.')
     return str(a)
 
+def discover_consoles():
+    """Send a local PS5 DDP discovery request; do not infer jailbreak status."""
+    local = private_ip(BIND_IP)
+    found = {}
+    request = b"SRCH * HTTP/1.1\ndevice-discovery-protocol-version:00030000\n"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind((local, 0))
+        sock.sendto(request, ('255.255.255.255', 1006))
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            sock.settimeout(max(0.01, end-time.monotonic()))
+            try:
+                raw, sender = sock.recvfrom(4096)
+            except socket.timeout:
+                break
+            if not raw.startswith(b'HTTP/1.1'):
+                continue
+            fields = {}
+            for line in raw.decode('utf-8', errors='replace').splitlines()[1:]:
+                if ':' in line:
+                    key, value = line.split(':',1)
+                    fields[key.strip().lower()] = value.strip()
+            if fields.get('host-type','').upper() != 'PS5':
+                continue
+            try:
+                ip = private_ip(sender[0])
+            except ValueError:
+                continue
+            found[ip] = (fields.get('host-name','PS5'), fields.get('system-version',''))
+    return sorted(found.items())
+
 def e(s): return html.escape(str(s or ''),quote=True)
 
 def steps(direction):
@@ -30,7 +66,7 @@ def steps(direction):
         return [('Prepare the regular PS5','Close GTA VI and return to the PS5 home screen. In GarlicTransfer, select this console and request its save list. If the console requests physical authorization, follow the power-button instructions displayed by GarlicTransfer.'),('Download and back up','Download a copy of the save with GarlicTransfer. Select the exported file below to back it up on the server and calculate its SHA-256 checksum.'),('Prepare the jailbroken PS5','Make sure the console is on your local network and disconnected from PSN. Start Garlic SaveMgr according to its official guide and check that the service responds.'),('Prepare the region and account','Compare the source and destination game and account IDs. Use the documented Garlic features where compatible. Keep the original backup.'),('Import and verify','With the game closed, follow the SaveMgr import procedure. Launch the game and check that the save loads. Do not confirm this step if an error occurs.')]
     return [('Prepare the jailbroken PS5','Close GTA VI. Send garlic-savemgr.elf to the elfldr service using the supported method for your console. Open http://YOUR-PS5-IP:8082 and verify that the SaveMgr interface loads.'),('Export and back up','Choose Download from SaveMgr to fetch the complete title archive directly to the Beelink. It may include multiple local users. Alternatively, select a manually exported file.'),('Prepare the region and account','Check the destination title and account. Prepare a compatible copy using the documented Garlic features. Do not modify the original backup.'),('Back up the regular PS5','In GarlicTransfer, download and verify a separate backup of the destination saves before considering any replacement. Stop if you cannot verify it.'),('Transfer and verify','Follow the GarlicTransfer Upload workflow and the confirmation prompts on the regular PS5. It may require removing an existing save; never do this without a verified backup. Launch the game and check that the save loads.')]
 
-CSS='''*{box-sizing:border-box}body{margin:0;background:#10141d;color:#eef3fa;font:16px system-ui,sans-serif}main{max-width:720px;margin:auto;padding:24px 16px 48px}header{display:flex;justify-content:space-between;align-items:center}h1{font-size:25px;margin:8px 0}h2{font-size:19px;margin:0 0 12px}p{line-height:1.5}small,.muted{color:#aab6c7}section{background:#1b2331;border:1px solid #344158;border-radius:16px;padding:18px;margin:16px 0}button,a.btn{display:inline-block;border:0;border-radius:10px;padding:13px 15px;background:#82b5ff;color:#101827;font:inherit;font-weight:650;text-decoration:none;cursor:pointer}button.secondary,a.secondary{background:#344158;color:#fff}input{width:100%;padding:12px;margin:5px 0 12px;background:#10141d;color:white;border:1px solid #53617a;border-radius:8px;font:inherit}label{display:block}form{margin:0 0 10px}progress{width:100%;height:18px;accent-color:#82b5ff}a{color:#a8caff}.row{display:flex;gap:10px;flex-wrap:wrap}.warn{color:#ffd48a}.tag{font-size:12px;border:1px solid #53617a;padding:6px 8px;border-radius:8px}.entry{border-top:1px solid #344158;padding:10px 0;overflow-wrap:anywhere}'''
+CSS='''*{box-sizing:border-box}body{margin:0;background:#10141d;color:#eef3fa;font:16px system-ui,sans-serif}main{max-width:720px;margin:auto;padding:24px 16px 48px}header{display:flex;justify-content:space-between;align-items:center}h1{font-size:25px;margin:8px 0}h2{font-size:19px;margin:0 0 12px}p{line-height:1.5}small,.muted{color:#aab6c7}section{background:#1b2331;border:1px solid #344158;border-radius:16px;padding:18px;margin:16px 0}button,a.btn{display:inline-block;border:0;border-radius:10px;padding:13px 15px;background:#82b5ff;color:#101827;font:inherit;font-weight:650;text-decoration:none;cursor:pointer}button.secondary,a.secondary{background:#344158;color:#fff}input,select{width:100%;padding:12px;margin:5px 0 12px;background:#10141d;color:white;border:1px solid #53617a;border-radius:8px;font:inherit}label{display:block}form{margin:0 0 10px}progress{width:100%;height:18px;accent-color:#82b5ff}a{color:#a8caff}.row{display:flex;gap:10px;flex-wrap:wrap}.warn{color:#ffd48a}.tag{font-size:12px;border:1px solid #53617a;padding:6px 8px;border-radius:8px}.entry{border-top:1px solid #344158;padding:10px 0;overflow-wrap:anywhere}'''
 
 def hidden(): return f'<input type="hidden" name="token" value="{TOKEN}">'
 def page(body): return f'<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>PS5 Save Sync</title><style>{CSS}</style><main><header><h1>PS5 Save Sync</h1><span class="tag">Prototype · local</span></header><p class="muted">Beelink · Save management</p>{body}</main></html>'
@@ -76,12 +112,25 @@ class Handler(BaseHTTPRequestHandler):
                 if j['backup']: body+=f'<p class="muted">SHA-256: {e(j["digest"])}</p>'
                 body+=f'<form method="post" action="/advance">{hidden()}<input type="hidden" name="id" value="{j["id"]}"><input type="hidden" name="step" value="{i}"><button {"disabled" if i==1 and not j["backup"] else ""}>Confirm and continue</button></form>'
             body+='</section>'
-        body+='<section><h2>Registered consoles</h2><p class="muted">Use reserved IP addresses on your router. Title and account IDs are entered manually for now.</p><form method="post" action="/profiles">'+hidden()
+        body+='<section><h2>Registered consoles</h2><p class="muted">Discover your PS5 consoles or enter their addresses manually. Select which console is regular and which is jailbroken. Title and account IDs are still manual.</p><p><a class="btn secondary" href="/?discover=1">Discover consoles</a></p>'
+        discovered = []
+        if parse_qs(urlsplit(self.path).query).get('discover') == ['1']:
+            try:
+                discovered = discover_consoles()
+                body+=f'<p>{len(discovered)} PS5 console(s) found. Select a console for each role below.</p>' if discovered else '<p>No consoles responded. Ensure both are on and on the same LAN, or enter their IP addresses manually.</p>'
+            except (OSError, ValueError) as exc:
+                body+=f'<p>Discovery unavailable: {e(exc)}. Check BIND_IP or enter IP addresses manually.</p>'
+        body+='<form method="post" action="/profiles">'+hidden()
         for kind,label in [('retail','Regular PS5'),('mod','Jailbroken PS5')]:
             p=profiles.get(kind,{})
             body+=f'<h3>{label}</h3>'
+            if discovered:
+                body+=f'<label>Detected consoles<select onchange="document.getElementById(\'{kind}_ip\').value=this.value"><option value="">Choose a console</option>'
+                for ip,(name,firmware) in discovered:
+                    body+=f'<option value="{e(ip)}">{e(name)} — {e(ip)} ({e(firmware)})</option>'
+                body+='</select></label>'
             for key,lab,ph in [('ip','Local IP address','192.168.1.20'),('title','Game title ID','PPSA…'),('account','Account reference','My profile')]:
-                body+=f'<label>{lab}<input name="{kind}_{key}" value="{e(p[key] if p else "")}" placeholder="{ph}" required></label>'
+                body+=f'<label>{lab}<input id="{kind}_{key}" name="{kind}_{key}" value="{e(p[key] if p else "")}" placeholder="{ph}" required></label>'
         body+='<button>Save profiles</button></form><a class="btn secondary" href="/status">Check SaveMgr</a></section><section><h2>History</h2>'
         for j in jobs: body+=f'<div class="entry">#{j["id"]} · {e("Regular → Jailbroken" if j["direction"]=="to_mod" else "Jailbroken → Regular")} · {j["step"]}/5 · {e(j["created"])} UTC {"· backup saved" if j["backup"] else ""}</div>'
         body+='</section><section><h2>Help</h2><a href="https://github.com/earthonion/GarlicTransfer">GarlicTransfer guide</a><p><a href="https://github.com/earthonion/garlic-savemgr/">Garlic SaveMgr guide</a></p></section>'
@@ -118,6 +167,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with db() as c:
                 if path.path=='/profiles':
+                    if private_ip(form['retail_ip']) == private_ip(form['mod_ip']):
+                        raise ValueError('Select two different consoles.')
                     for kind in ('retail','mod'):
                         ip=private_ip(form[kind+'_ip']); title=form[kind+'_title'].strip(); account=form[kind+'_account'].strip()
                         if not title or not account or len(title)>40 or len(account)>100: raise ValueError('Invalid profile')
@@ -149,4 +200,4 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     if len(PASSWORD)<12: raise SystemExit('Set SYNC_PASSWORD to at least 12 characters.')
-    init(); ThreadingHTTPServer(('0.0.0.0',8080),Handler).serve_forever()
+    init(); ThreadingHTTPServer((BIND_IP,SYNC_PORT),Handler).serve_forever()
