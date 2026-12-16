@@ -2,6 +2,7 @@ import base64, hashlib, hmac, html, ipaddress, json, os, secrets, sqlite3, time,
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
+from savemgr import download_title_archive
 
 DATA=Path(os.environ.get('DATA_DIR','data')); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'sync.sqlite'; BACKUPS=DATA/'backups'; BACKUPS.mkdir(exist_ok=True)
@@ -27,7 +28,7 @@ def e(s): return html.escape(str(s or ''),quote=True)
 def steps(direction):
     if direction=='to_mod':
         return [('Prepare the regular PS5','Close GTA VI and return to the PS5 home screen. In GarlicTransfer, select this console and request its save list. If the console requests physical authorization, follow the power-button instructions displayed by GarlicTransfer.'),('Download and back up','Download a copy of the save with GarlicTransfer. Select the exported file below to back it up on the server and calculate its SHA-256 checksum.'),('Prepare the jailbroken PS5','Make sure the console is on your local network and disconnected from PSN. Start Garlic SaveMgr according to its official guide and check that the service responds.'),('Prepare the region and account','Compare the source and destination game and account IDs. Use the documented Garlic features where compatible. Keep the original backup.'),('Import and verify','With the game closed, follow the SaveMgr import procedure. Launch the game and check that the save loads. Do not confirm this step if an error occurs.')]
-    return [('Prepare the jailbroken PS5','Close GTA VI. Start Garlic SaveMgr according to its official guide and verify that it responds.'),('Export and back up','Export a copy of the save from SaveMgr. Select the file below to back it up on the Beelink and calculate its SHA-256 checksum.'),('Prepare the region and account','Check the destination title and account. Prepare a compatible copy using the documented Garlic features. Do not modify the original backup.'),('Back up the regular PS5','In GarlicTransfer, download and verify a separate backup of the destination saves before considering any replacement. Stop if you cannot verify it.'),('Transfer and verify','Follow the GarlicTransfer Upload workflow and the confirmation prompts on the regular PS5. It may require removing an existing save; never do this without a verified backup. Launch the game and check that the save loads.')]
+    return [('Prepare the jailbroken PS5','Close GTA VI. Send garlic-savemgr.elf to the elfldr service using the supported method for your console. Open http://YOUR-PS5-IP:8082 and verify that the SaveMgr interface loads.'),('Export and back up','Choose Download from SaveMgr to fetch the complete title archive directly to the Beelink. It may include multiple local users. Alternatively, select a manually exported file.'),('Prepare the region and account','Check the destination title and account. Prepare a compatible copy using the documented Garlic features. Do not modify the original backup.'),('Back up the regular PS5','In GarlicTransfer, download and verify a separate backup of the destination saves before considering any replacement. Stop if you cannot verify it.'),('Transfer and verify','Follow the GarlicTransfer Upload workflow and the confirmation prompts on the regular PS5. It may require removing an existing save; never do this without a verified backup. Launch the game and check that the save loads.')]
 
 CSS='''*{box-sizing:border-box}body{margin:0;background:#10141d;color:#eef3fa;font:16px system-ui,sans-serif}main{max-width:720px;margin:auto;padding:24px 16px 48px}header{display:flex;justify-content:space-between;align-items:center}h1{font-size:25px;margin:8px 0}h2{font-size:19px;margin:0 0 12px}p{line-height:1.5}small,.muted{color:#aab6c7}section{background:#1b2331;border:1px solid #344158;border-radius:16px;padding:18px;margin:16px 0}button,a.btn{display:inline-block;border:0;border-radius:10px;padding:13px 15px;background:#82b5ff;color:#101827;font:inherit;font-weight:650;text-decoration:none;cursor:pointer}button.secondary,a.secondary{background:#344158;color:#fff}input{width:100%;padding:12px;margin:5px 0 12px;background:#10141d;color:white;border:1px solid #53617a;border-radius:8px;font:inherit}label{display:block}form{margin:0 0 10px}progress{width:100%;height:18px;accent-color:#82b5ff}a{color:#a8caff}.row{display:flex;gap:10px;flex-wrap:wrap}.warn{color:#ffd48a}.tag{font-size:12px;border:1px solid #53617a;padding:6px 8px;border-radius:8px}.entry{border-top:1px solid #344158;padding:10px 0;overflow-wrap:anywhere}'''
 
@@ -70,6 +71,8 @@ class Handler(BaseHTTPRequestHandler):
                 title,desc=st[i]; body+=f'<h2>{i+1}. {e(title)}</h2><p>{e(desc)}</p><p class="warn">Action required.</p>'
                 if i==1:
                     body+=f'<label>Backup file<input id="file" type="file"></label><button type="button" onclick="upload({j["id"]})">Save backup</button><p id="uploadstatus" aria-live="polite">{"Backup recorded" if j["backup"] else "No backup yet"}</p>'
+                if i==1 and j['direction']=='to_retail':
+                    body+=f'<form method="post" action="/savemgr-backup" onsubmit="this.querySelector(\'button\').disabled=true;this.querySelector(\'button\').textContent=\'Downloading and verifying…\'">{hidden()}<input type="hidden" name="id" value="{j["id"]}"><p class="muted">Downloads the full registered title archive; may include multiple local accounts.</p><button>Download from SaveMgr</button></form>'
                 if j['backup']: body+=f'<p class="muted">SHA-256: {e(j["digest"])}</p>'
                 body+=f'<form method="post" action="/advance">{hidden()}<input type="hidden" name="id" value="{j["id"]}"><input type="hidden" name="step" value="{i}"><button {"disabled" if i==1 and not j["backup"] else ""}>Confirm and continue</button></form>'
             body+='</section>'
@@ -119,6 +122,21 @@ class Handler(BaseHTTPRequestHandler):
                         ip=private_ip(form[kind+'_ip']); title=form[kind+'_title'].strip(); account=form[kind+'_account'].strip()
                         if not title or not account or len(title)>40 or len(account)>100: raise ValueError('Invalid profile')
                         c.execute('INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)',(kind,ip,title,account))
+                elif path.path=='/savemgr-backup':
+                    jid=int(form['id'])
+                    job=c.execute('SELECT * FROM jobs WHERE id=?',(jid,)).fetchone()
+                    profile=c.execute("SELECT * FROM profiles WHERE kind='mod'").fetchone()
+                    if not job or job['direction']!='to_retail' or job['step']!=1:
+                        raise ValueError('Start a Jailbroken → Regular transfer and complete preparation first.')
+                    if not profile:
+                        raise ValueError('Register the jailbroken console and its title ID first.')
+                    try:
+                        name,digest,size=download_title_archive(profile['ip'],profile['title'],BACKUPS)
+                    except Exception as exc:
+                        raise ValueError('SaveMgr backup failed: '+str(exc)) from exc
+                    result=c.execute('UPDATE jobs SET backup=?,digest=? WHERE id=? AND step=1',(name,digest,jid))
+                    if result.rowcount!=1:
+                        raise ValueError('Transfer step changed. Archive retained in backup storage.')
                 elif path.path=='/new':
                     d=form['direction']; assert d in ('to_mod','to_retail'); c.execute('INSERT INTO jobs(direction) VALUES(?)',(d,))
                 elif path.path=='/advance':
