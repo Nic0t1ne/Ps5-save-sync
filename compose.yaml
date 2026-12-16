@@ -1,9 +1,10 @@
 services:
   save-sync:
     build: .
-    ports:
-      - "${BIND_IP:-127.0.0.1}:8080:8080"
+    network_mode: host
     environment:
+      BIND_IP: "${BIND_IP:-127.0.0.1}"
+      SYNC_PORT: "${SYNC_PORT:-8085}"
       SYNC_PASSWORD: "${SYNC_PASSWORD:?Define SYNC_PASSWORD}"
     volumes:
       - saves:/data
