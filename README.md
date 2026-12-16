@@ -1,4 +1,4 @@
-# PS5 Save Sync — Prototype 0.2
+# PS5 Save Sync — Prototype 0.3
 
 A local, English-language web interface for managing PS5 saves on a Beelink running ZimaOS. This version does not incorporate or modify Garlic's source code. Direct SaveMgr title-archive downloads are implemented. Regular-console extraction, save conversion and restoration remain manual, with guided steps. The progress bar reflects user confirmations, not live console telemetry. The app does not connect to PSN, perform destructive restores, or automate physical authorization.
 
@@ -14,8 +14,10 @@ A local, English-language web interface for managing PS5 saves on a Beelink runn
 
 2. Edit `.env`. Set a long, unique password (at least 12 characters) and set `BIND_IP` to your Beelink's LAN IP address. Keep `127.0.0.1` if testing on the server itself.
 3. Start the application with `docker compose up -d --build`.
-4. In Safari, open `http://YOUR-BEELINK-IP:8080`. Sign in as `admin` with the password you configured. HTTP Basic authentication does not encrypt the password. Use only a trusted private network, never expose this port to the internet, and configure HTTPS for ongoing use.
-5. Register each console's IP address, game title ID and account reference. No PSN credentials are required.
+4. In Safari, open `http://YOUR-BEELINK-IP:8085`. Sign in as `admin` with the password you configured. HTTP Basic authentication does not encrypt the password. Use only a trusted private network, never expose this port to the internet, and configure HTTPS for ongoing use.
+5. Turn on both PS5 consoles and connect them to the same LAN as the Beelink. Under **Registered consoles**, choose **Discover consoles**, then select a detected console for each role. The IP fields fill automatically. Enter the game title IDs and account references, then select **Save profiles**. Discovery cannot identify jailbreak status or extract title IDs and accounts yet. If discovery fails, enter the IP addresses manually. No PSN credentials are required.
+
+The Linux/ZimaOS deployment uses Docker host networking so local DDP broadcast can reach the physical LAN. The app binds only to `BIND_IP`, on `SYNC_PORT` (8085 by default); configure your Beelink LAN IP rather than exposing the service publicly. Keep other services on their existing ports. Discovery is based on the upstream [GarlicTransfer DDP discovery implementation](https://github.com/earthonion/GarlicTransfer/blob/main/poc/dt_discovery.py), but has not yet been tested on physical consoles.
 
 ## Transfer workflow
 
