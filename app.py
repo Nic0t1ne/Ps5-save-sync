@@ -2,7 +2,11 @@ import base64, hashlib, hmac, html, ipaddress, json, os, secrets, sqlite3, time,
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
-from savemgr import download_title_archive
+from savemgr import download_title_archive, list_inventory
+from garlic_backend import DownloadSession
+import threading
+RETAIL_SESSION = None
+RETAIL_LOCK = threading.Lock()
 import socket
 
 BIND_IP = os.environ.get('BIND_IP', '127.0.0.1')
@@ -83,6 +87,45 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.auth(): return
         path=urlsplit(self.path).path
+        if path=='/retail':
+            with db() as c:
+                profiles={p['kind']:p for p in c.execute('SELECT * FROM profiles')}
+            if len(profiles)!=2:
+                return self.reply(page('<p>Register both consoles first.</p><a href="/">Back</a>'),400)
+            session=RETAIL_SESSION
+            body='<section><h2>Regular PS5 — live GarlicTransfer</h2><p>Start the upstream garlic-local-worker.elf on the jailbroken PS5. Keep both consoles on the LAN and the game closed. The worker must be listening on port 9022.</p>'
+            if not session or session.process.poll() is not None:
+                body+=f'<form method="post" action="/retail-start">{hidden()}<label>Decimal PSN account ID (not password)<input name="account" value="{e(profiles["retail"]["account"])}" required inputmode="numeric"></label><button>Browse console saves</button></form>'
+            if session:
+                s=session.snapshot()
+                body+=f'<p><strong>{e(s["state"])}</strong> — {e(s["message"])}</p>'
+                if s["error"]: body+=f'<p class="warn">{e(s["error"])}</p>'
+                if s["state"]=="authorization":
+                    body+='<p class="warn">On the regular PS5, briefly press the power button until it beeps, then release.</p>'
+                if s["progress"]: body+=f'<p>Backend progress: {e(json.dumps(s["progress"]))}</p>'
+                if s["downloaded"]: body+=f'<p>Downloaded entries: {e(s["downloaded"])} · server folder: {e(s["output"])}</p>'
+                if s["state"]=="ready":
+                    users={str(u["id"]):u.get("name",u["id"]) for u in s["users"]}
+                    body+=f'<form method="post" action="/retail-download">{hidden()}'
+                    for x in s["entries"]:
+                        body+=f'<label><input style="width:auto" type="checkbox" name="entry" value="{int(x["id"])}">{e(x["title"])} — {e(users.get(str(x["owner"]),x["owner"]))} {"(downloaded)" if x.get("downloaded") else ""}</label>'
+                    body+='<button>Download selected</button></form>'
+                    body+=f'<form method="post" action="/retail-finish">{hidden()}<button>Finish and reboot regular PS5</button></form>'
+                if s["state"] in ("connecting","authorization","downloading","finishing"):
+                    body+='<script>setTimeout(()=>location.reload(),2000)</script>'
+            return self.reply(page(body+'<p><a href="/retail">Refresh</a> · <a href="/">Back</a></p></section>'))
+        if path=='/inventory':
+            with db() as c: p=c.execute("SELECT ip FROM profiles WHERE kind='mod'").fetchone()
+            if not p: return self.reply(page('<p>Register the jailbroken PS5 first.</p><a href="/">Back</a>'),400)
+            try:
+                rows=list_inventory(p['ip'])
+            except Exception as exc:
+                return self.reply(page(f'<p>SaveMgr inventory failed: {e(exc)}</p><a href="/">Back</a>'),502)
+            body='<section><h2>Jailbroken PS5 — live SaveMgr inventory</h2><p>Select a game and user. The current archive download includes the entire title, not just the chosen account.</p>'
+            for row in rows:
+                body+=f'<form method="post" action="/inventory-select">{hidden()}<input type="hidden" name="title" value="{e(row["title"])}"><input type="hidden" name="account" value="{e(row["uid"])}"><p>{e(row["game"])} · {e(row["user"])} · {row["count"]} save(s)</p><button>Select</button></form>'
+            if not rows: body+='<p>No internal PS5 saves found.</p>'
+            return self.reply(page(body+'<a href="/">Back</a></section>'))
         if path=='/status':
             with db() as c: p=c.execute("SELECT ip FROM profiles WHERE kind='mod'").fetchone()
             if not p: return self.reply(page('<p>Register the jailbroken PS5 first.</p><a href="/">Back</a>'),400)
@@ -112,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                 if j['backup']: body+=f'<p class="muted">SHA-256: {e(j["digest"])}</p>'
                 body+=f'<form method="post" action="/advance">{hidden()}<input type="hidden" name="id" value="{j["id"]}"><input type="hidden" name="step" value="{i}"><button {"disabled" if i==1 and not j["backup"] else ""}>Confirm and continue</button></form>'
             body+='</section>'
-        body+='<section><h2>Registered consoles</h2><p class="muted">Discover your PS5 consoles or enter their addresses manually. Select which console is regular and which is jailbroken. Title and account IDs are still manual.</p><p><a class="btn secondary" href="/?discover=1">Discover consoles</a></p>'
+        body+='<section><h2>Registered consoles</h2><p class="muted">Discover your PS5 consoles or enter their addresses manually. Select which console is regular and which is jailbroken. Browse each console to select games and users. Manual fields remain available.</p><p><a class="btn secondary" href="/?discover=1">Discover consoles</a></p>'
         discovered = []
         if parse_qs(urlsplit(self.path).query).get('discover') == ['1']:
             try:
@@ -130,8 +173,8 @@ class Handler(BaseHTTPRequestHandler):
                     body+=f'<option value="{e(ip)}">{e(name)} — {e(ip)} ({e(firmware)})</option>'
                 body+='</select></label>'
             for key,lab,ph in [('ip','Local IP address','192.168.1.20'),('title','Game title ID','PPSA…'),('account','Account reference','My profile')]:
-                body+=f'<label>{lab}<input id="{kind}_{key}" name="{kind}_{key}" value="{e(p[key] if p else "")}" placeholder="{ph}" required></label>'
-        body+='<button>Save profiles</button></form><a class="btn secondary" href="/status">Check SaveMgr</a></section><section><h2>History</h2>'
+                body+=f'<label>{lab}<input id="{kind}_{key}" name="{kind}_{key}" value="{e(p[key] if p else "")}" placeholder="{ph}" {"required" if key=="ip" else ""}></label>'
+        body+='<button>Save profiles</button></form><a class="btn secondary" href="/status">Check SaveMgr</a><p><a class="btn secondary" href="/inventory">Browse jailbroken saves</a></p><p><a class="btn secondary" href="/retail">Browse regular saves</a></p></section><section><h2>History</h2>'
         for j in jobs: body+=f'<div class="entry">#{j["id"]} · {e("Regular → Jailbroken" if j["direction"]=="to_mod" else "Jailbroken → Regular")} · {j["step"]}/5 · {e(j["created"])} UTC {"· backup saved" if j["backup"] else ""}</div>'
         body+='</section><section><h2>Help</h2><a href="https://github.com/earthonion/GarlicTransfer">GarlicTransfer guide</a><p><a href="https://github.com/earthonion/garlic-savemgr/">Garlic SaveMgr guide</a></p></section>'
         body+=f'''<script>async function upload(id){{let f=document.getElementById('file').files[0],s=document.getElementById('uploadstatus');if(!f){{s.textContent='Select a file';return;}}s.textContent='Saving backup…';try{{let r=await fetch('/backup?id='+id,{{method:'POST',headers:{{'X-Sync-Token':'{TOKEN}','Content-Type':'application/octet-stream'}},body:f}});if(!r.ok)throw Error(await r.text());location.reload();}}catch(x){{s.textContent='Error: '+x.message;}}}}</script>'''
@@ -162,16 +205,43 @@ class Handler(BaseHTTPRequestHandler):
                 tmp.unlink(missing_ok=True); return self.reply('Could not save backup',500)
             return self.reply('OK',kind='text/plain')
         if not 0<n<=16384: return self.reply('Invalid request',400)
-        form={k:v[0] for k,v in parse_qs(self.rfile.read(n).decode(),keep_blank_values=True).items()}
+        values=parse_qs(self.rfile.read(n).decode(),keep_blank_values=True)
+        form={k:v[0] for k,v in values.items()}
         if not hmac.compare_digest(form.get('token',''),TOKEN): return self.reply('Invalid token',403)
+        global RETAIL_SESSION
         try:
+            if path.path in ('/retail-start','/retail-download','/retail-finish'):
+                with RETAIL_LOCK:
+                    if path.path=='/retail-start':
+                        if RETAIL_SESSION and RETAIL_SESSION.process.poll() is None:
+                            raise ValueError('A console session is already open.')
+                        with db() as c:
+                            profiles={p['kind']:p for p in c.execute('SELECT * FROM profiles')}
+                        if len(profiles)!=2: raise ValueError('Register both consoles first.')
+                        account=form['account'].strip()
+                        RETAIL_SESSION=DownloadSession(profiles['retail']['ip'],profiles['mod']['ip'],account,DATA/'retail-downloads'/secrets.token_hex(12))
+                        with db() as c: c.execute("UPDATE profiles SET account=? WHERE kind='retail'",(account,))
+                    elif not RETAIL_SESSION:
+                        raise ValueError('No open session.')
+                    elif path.path=='/retail-download':
+                        RETAIL_SESSION.select([int(x) for x in values.get('entry',[])])
+                    else:
+                        RETAIL_SESSION.finish()
+                return self.redirect('/retail')
             with db() as c:
-                if path.path=='/profiles':
+                if path.path=='/inventory-select':
+                    p=c.execute("SELECT ip FROM profiles WHERE kind='mod'").fetchone()
+                    if not p: raise ValueError('Register the jailbroken console.')
+                    rows=list_inventory(p['ip'])
+                    if not any(x['title']==form['title'] and x['uid']==form['account'] for x in rows):
+                        raise ValueError('Save no longer present; refresh inventory.')
+                    c.execute("UPDATE profiles SET title=?, account=? WHERE kind='mod'",(form['title'],form['account']))
+                elif path.path=='/profiles':
                     if private_ip(form['retail_ip']) == private_ip(form['mod_ip']):
                         raise ValueError('Select two different consoles.')
                     for kind in ('retail','mod'):
                         ip=private_ip(form[kind+'_ip']); title=form[kind+'_title'].strip(); account=form[kind+'_account'].strip()
-                        if not title or not account or len(title)>40 or len(account)>100: raise ValueError('Invalid profile')
+                        if len(title)>40 or len(account)>100: raise ValueError('Invalid profile')
                         c.execute('INSERT OR REPLACE INTO profiles VALUES(?,?,?,?)',(kind,ip,title,account))
                 elif path.path=='/savemgr-backup':
                     jid=int(form['id'])
@@ -195,7 +265,7 @@ class Handler(BaseHTTPRequestHandler):
                     if not j or step!=j['step'] or not 0<=step<5 or (step==1 and not j['backup']): raise ValueError('Invalid step or backup')
                     c.execute('UPDATE jobs SET step=step+1 WHERE id=? AND step=?',(jid,step))
                 else: return self.reply('Not found',404)
-        except (ValueError,KeyError,AssertionError) as x: return self.reply(page(f'<p>Error: {e(x)}</p><a href="/">Back</a>'),400)
+        except (ValueError,KeyError,AssertionError,OSError,RuntimeError) as x: return self.reply(page(f'<p>Error: {e(x)}</p><a href="/">Back</a>'),400)
         self.redirect()
 
 if __name__=='__main__':
